@@ -1,3 +1,4 @@
+import os
 import unittest
 from unittest.mock import Mock, patch
 
@@ -205,6 +206,108 @@ class CropTests(unittest.TestCase):
             with patch.object(changer, 'CropOverlay', return_value=Mock(result=None)):
                 changer.select_crop(Mock())
             self.assertEqual(changer.crop_selection, previous)
+
+
+class InputModeTests(unittest.TestCase):
+    def setUp(self):
+        values = {
+            'input_file_var': 'source.mov', 'input_path_var': 'source_folder',
+            'output_path_var': 'output', 'delay_var': '120',
+            'start_var': '00:00:10', 'end_var': '00:00:30',
+            'encoding_mode_var': 'cq', 'qp_var': '24',
+            'vbr_avg_var': '2000k', 'vbr_max_var': '4000k',
+            'crop_enabled_var': True,
+        }
+        self.variables = {name: Mock() for name in values}
+        for name, value in values.items():
+            self.variables[name].get.return_value = value
+        self.notebook = Mock()
+        self.notebook.select.return_value = 'file_tab'
+        self.crop = (.25, .25, .5, .5, '16:9')
+        self.addCleanup(patch.stopall)
+        patch.multiple(changer, create=True, **self.variables,
+                       input_notebook=self.notebook, file_tab='file_tab',
+                       crop_selection=self.crop).start()
+        self.convert = patch.object(changer, 'convert_video').start()
+        self.messages = patch.object(changer, 'messagebox').start()
+        self.makedirs = patch.object(changer.os, 'makedirs').start()
+        self.walk = patch.object(changer.os, 'walk', return_value=[
+            ('source_folder', [], ['movie.mov', 'notes.txt']),
+            (os.path.join('source_folder', 'nested'), [], ['clip.mkv']),
+        ]).start()
+        self.copy = patch.object(changer.shutil, 'copy2').start()
+        patch.object(changer.os.path, 'isfile', return_value=True).start()
+        patch.object(changer.os.path, 'isdir', return_value=True).start()
+
+    def test_file_conversion_applies_crop_and_cut_without_walking_folder(self):
+        changer.process()
+        self.convert.assert_called_once_with(
+            'source.mov', os.path.join('output', 'editMovie', 'source.mp4'),
+            '120', '00:00:10', '00:00:30', 'cq', '24', '2000k', '4000k', crop=self.crop,
+        )
+        self.walk.assert_not_called()
+        self.copy.assert_not_called()
+        self.messages.showerror.assert_not_called()
+        self.messages.showinfo.assert_called_once()
+
+    def test_folder_conversion_ignores_file_edits_and_preserves_hierarchy(self):
+        self.notebook.select.return_value = 'folder_tab'
+        changer.crop_selection = None
+        changer.process()
+        self.assertEqual(self.convert.call_count, 2)
+        for conversion in self.convert.call_args_list:
+            self.assertEqual(conversion.args[3:5], ('', ''))
+            self.assertEqual(conversion.kwargs, {'crop': None})
+        self.assertEqual(self.convert.call_args.args[1],
+                         os.path.join('output', 'editMovie', 'nested', 'clip.mp4'))
+        self.copy.assert_called_once_with(
+            os.path.join('source_folder', 'notes.txt'),
+            os.path.join('output', 'editMovie', 'notes.txt'),
+        )
+        self.messages.showerror.assert_not_called()
+
+    def test_missing_input_or_output_is_rejected(self):
+        for tab, name in (('file_tab', 'input_file_var'), ('folder_tab', 'input_path_var'),
+                          ('file_tab', 'output_path_var'), ('folder_tab', 'output_path_var')):
+            with self.subTest(tab=tab, variable=name):
+                self.notebook.select.return_value = tab
+                variable = self.variables[name]
+                previous = variable.get.return_value
+                variable.get.return_value = ''
+                self.messages.reset_mock()
+                changer.process()
+                variable.get.return_value = previous
+                self.messages.showerror.assert_called_once()
+                self.convert.assert_not_called()
+                self.makedirs.assert_not_called()
+
+    def test_file_crop_requires_selection(self):
+        changer.crop_selection = None
+        changer.process()
+        self.messages.showerror.assert_called_once_with('エラー', '切り抜き範囲を指定してください')
+        self.convert.assert_not_called()
+
+    def test_file_conversion_can_disable_crop(self):
+        self.variables['crop_enabled_var'].get.return_value = False
+        changer.process()
+        self.assertEqual(self.convert.call_args.kwargs, {'crop': None})
+
+    def test_invalid_video_file_is_rejected(self):
+        self.variables['input_file_var'].get.return_value = 'notes.txt'
+        changer.process()
+        self.messages.showerror.assert_called_once()
+        self.convert.assert_not_called()
+
+    def test_file_picker_updates_only_file_path(self):
+        with patch.object(changer.filedialog, 'askopenfilename', return_value='chosen.mkv'):
+            changer.select_input_file()
+        self.variables['input_file_var'].set.assert_called_once_with('chosen.mkv')
+        self.variables['input_path_var'].set.assert_not_called()
+
+    def test_cancel_file_picker_preserves_path(self):
+        with patch.object(changer.filedialog, 'askopenfilename', return_value=''):
+            changer.select_input_file()
+        self.variables['input_file_var'].set.assert_not_called()
 
 
 class EncodingModeTests(unittest.TestCase):

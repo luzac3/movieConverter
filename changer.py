@@ -2,7 +2,7 @@ import os
 import shutil
 import ffmpeg
 import tkinter as tk
-from tkinter import filedialog, messagebox
+from tkinter import filedialog, messagebox, ttk
 
 VIDEO_EXTS = ('.mp4', '.mov', '.avi', '.mkv', '.wmv', '.flv','.mpg','.m2ts')
 
@@ -147,6 +147,13 @@ def select_input_dir():
     if path:
         input_path_var.set(path)
 
+def select_input_file():
+    path = filedialog.askopenfilename(
+        filetypes=[('動画ファイル', ' '.join('*' + ext for ext in VIDEO_EXTS))]
+    )
+    if path:
+        input_file_var.set(path)
+
 def select_output_dir():
     path = filedialog.askdirectory()
     if path:
@@ -261,23 +268,32 @@ def convert_video(in_file, out_file, delay, start, end, mode, qp, vbr_avg, vbr_m
             print(str(e))
 
 def process():
-    input_dir = input_path_var.get()
-    output_dir = output_path_var.get() + "\\editMovie"
+    file_mode = input_notebook.select() == str(file_tab)
+    input_path = input_file_var.get() if file_mode else input_path_var.get()
+    output_path = output_path_var.get()
+    if not input_path or not output_path:
+        messagebox.showerror("エラー", "入力ファイルと出力フォルダを指定してください" if file_mode
+                             else "入力・出力フォルダを指定してください")
+        return
+    if file_mode and (not os.path.isfile(input_path) or not input_path.lower().endswith(VIDEO_EXTS)):
+        messagebox.showerror("エラー", "有効な動画ファイルを指定してください")
+        return
+    if not file_mode and not os.path.isdir(input_path):
+        messagebox.showerror("エラー", "有効な入力フォルダを指定してください")
+        return
+    output_dir = os.path.join(output_path, "editMovie")
     delay = delay_var.get()
-    start = start_var.get()
-    end = end_var.get()
+    start = start_var.get() if file_mode else ''
+    end = end_var.get() if file_mode else ''
     mode = encoding_mode_var.get()
     qp = qp_var.get()
     vbr_avg = vbr_avg_var.get()
     vbr_max = vbr_max_var.get()
-    crop = crop_selection if crop_enabled_var.get() else None
+    crop_enabled = file_mode and crop_enabled_var.get()
+    crop = crop_selection if crop_enabled else None
 
-    if crop_enabled_var.get() and crop is None:
+    if crop_enabled and crop is None:
         messagebox.showerror("エラー", "切り抜き範囲を指定してください")
-        return
-
-    if not input_dir or not output_dir:
-        messagebox.showerror("エラー", "入力・出力フォルダを指定してください")
         return
 
     try:
@@ -286,6 +302,18 @@ def process():
         messagebox.showerror("エラー", str(e))
         return
 
+    if file_mode:
+        try:
+            os.makedirs(output_dir, exist_ok=True)
+            out_file = os.path.join(output_dir, os.path.splitext(os.path.basename(input_path))[0] + ".mp4")
+            convert_video(input_path, out_file, delay, start, end, mode, qp, vbr_avg, vbr_max, crop=crop)
+        except Exception as e:
+            messagebox.showerror("変換エラー", f"{input_path} の変換に失敗しました\n{e}")
+            return
+        messagebox.showinfo("完了", "変換が完了しました")
+        return
+
+    input_dir = input_path
     for root, _, files in os.walk(input_dir):
         for file in files:
             rel_dir = os.path.relpath(root, input_dir)
@@ -305,6 +333,7 @@ def process():
 
 def main():
     global input_path_var, output_path_var, delay_var, start_var, end_var
+    global input_file_var, input_notebook, file_tab
     global qp_var, vbr_avg_var, vbr_max_var, encoding_mode_var
     global qp_entry, vbr_avg_entry, vbr_max_entry
     global crop_ratio_var, crop_enabled_var, crop_status_var
@@ -313,6 +342,7 @@ def main():
     root.title("動画一括MP4変換(AV1 GPU CQ/QP/VBR/音量正規化/副音声対応)")
 
     input_path_var = tk.StringVar(value="")
+    input_file_var = tk.StringVar(value="")
     output_path_var = tk.StringVar(value="")
     delay_var = tk.StringVar(value="0")
     start_var = tk.StringVar(value="00:00:00")
@@ -326,9 +356,20 @@ def main():
     crop_status_var = tk.StringVar(value='未指定：範囲を指定してください')
     crop_ratio_var.trace_add('write', change_crop_ratio)
 
-    tk.Label(root, text="入力フォルダ").grid(row=0, column=0)
-    tk.Entry(root, textvariable=input_path_var, width=40).grid(row=0, column=1)
-    tk.Button(root, text="参照", command=select_input_dir).grid(row=0, column=2)
+    input_notebook = ttk.Notebook(root)
+    input_notebook.grid(row=0, column=0, columnspan=3, sticky='ew', padx=8, pady=8)
+    file_tab = ttk.Frame(input_notebook)
+    folder_tab = ttk.Frame(input_notebook)
+    input_notebook.add(file_tab, text="ファイル指定")
+    input_notebook.add(folder_tab, text="フォルダ指定")
+
+    tk.Label(file_tab, text="入力ファイル").grid(row=0, column=0)
+    tk.Entry(file_tab, textvariable=input_file_var, width=40).grid(row=0, column=1)
+    tk.Button(file_tab, text="参照", command=select_input_file).grid(row=0, column=2)
+
+    tk.Label(folder_tab, text="入力フォルダ").grid(row=0, column=0)
+    tk.Entry(folder_tab, textvariable=input_path_var, width=40).grid(row=0, column=1)
+    tk.Button(folder_tab, text="参照", command=select_input_dir).grid(row=0, column=2)
 
     tk.Label(root, text="出力フォルダ").grid(row=1, column=0)
     tk.Entry(root, textvariable=output_path_var, width=40).grid(row=1, column=1)
@@ -337,11 +378,11 @@ def main():
     tk.Label(root, text="音声と映像のずれ(ms)").grid(row=2, column=0)
     tk.Entry(root, textvariable=delay_var).grid(row=2, column=1)
 
-    tk.Label(root, text="サンプリング開始時間(例: 00:00:10)").grid(row=3, column=0)
-    tk.Entry(root, textvariable=start_var).grid(row=3, column=1)
+    tk.Label(file_tab, text="カット開始時間(例: 00:00:10)").grid(row=1, column=0)
+    tk.Entry(file_tab, textvariable=start_var).grid(row=1, column=1)
 
-    tk.Label(root, text="サンプリング終了時間(例: 00:00:30)").grid(row=4, column=0)
-    tk.Entry(root, textvariable=end_var).grid(row=4, column=1)
+    tk.Label(file_tab, text="カット終了時間(例: 00:00:30)").grid(row=2, column=0)
+    tk.Entry(file_tab, textvariable=end_var).grid(row=2, column=1)
 
     # エンコーディングモード選択
     tk.Label(root, text="エンコーディングモード").grid(row=5, column=0)
@@ -366,8 +407,8 @@ def main():
     vbr_max_entry.grid(row=8, column=1)
 
     tk.Label(root, text="CQは画質目標に応じて容量が変動します。CQとQPの同じ値は同じ画質ではありません。\nまずCQ 24で確認し、画質優先なら値を下げ、容量優先なら上げてください。").grid(row=9, column=0, columnspan=3)
-    crop_frame = tk.LabelFrame(root, text='画面上の枠で切り抜き範囲を指定')
-    crop_frame.grid(row=10, column=0, columnspan=3, sticky='ew', padx=8, pady=8)
+    crop_frame = tk.LabelFrame(file_tab, text='画面上の枠で切り抜き範囲を指定')
+    crop_frame.grid(row=3, column=0, columnspan=3, sticky='ew', padx=8, pady=8)
     tk.Checkbutton(crop_frame, text='切り抜きを適用', variable=crop_enabled_var).grid(row=0, column=0)
     tk.OptionMenu(crop_frame, crop_ratio_var, *CROP_RATIOS).grid(row=0, column=1)
     tk.Button(crop_frame, text='範囲を指定', command=lambda: select_crop(root)).grid(row=0, column=2)
