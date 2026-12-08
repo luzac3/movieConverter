@@ -1,0 +1,5 @@
+ffmpeg-python==0.2.0
+mediapipe==0.10.35
+opencv-contrib-python==5.1.0.95
+numpy==2.5.5
+scipy==1.18.1

@@ -1,13 +1,18 @@
 import os
 import shutil
+import queue
+import threading
 import ffmpeg
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
+
+import audio_sync
 
 VIDEO_EXTS = ('.mp4', '.mov', '.avi', '.mkv', '.wmv', '.flv','.mpg','.m2ts')
 
 CROP_RATIOS = {'16:9': (16, 9), '9:16': (9, 16), '1:1': (1, 1), '4:3': (4, 3)}
 crop_selection = None
+sync_running = False
 
 def fit_crop_rect(x, y, width, screen_width, screen_height, ratio):
     aspect = ratio[0] / ratio[1]
@@ -331,12 +336,67 @@ def process():
                 shutil.copy2(in_file, os.path.join(out_dir, file))
     messagebox.showinfo("完了", "変換が完了しました")
 
+def start_audio_sync(parent):
+    global sync_running
+    if sync_running:
+        return
+    path, output = input_file_var.get(), output_path_var.get()
+    if not os.path.isfile(path) or not path.lower().endswith(VIDEO_EXTS) or not output:
+        messagebox.showerror('エラー', '有効な動画ファイルと出力フォルダを指定してください')
+        return
+    try:
+        start, duration = audio_sync.parse_analysis_range(sync_start_var.get(), sync_minutes_var.get())
+    except ValueError as exc:
+        messagebox.showerror('エラー', str(exc))
+        return
+    events = queue.Queue()
+    sync_running = True
+    sync_button.config(state='disabled')
+    sync_status_var.set('AI解析を開始します')
+
+    def work():
+        try:
+            result, destination = audio_sync.analyze_and_correct(
+                path, output, start, duration, progress=lambda text: events.put(('progress', text)))
+            events.put(('done', (result, destination)))
+        except Exception as exc:
+            events.put(('error', str(exc)))
+
+    def poll():
+        global sync_running
+        try:
+            while True:
+                kind, value = events.get_nowait()
+                if kind == 'progress':
+                    sync_status_var.set(value)
+                    continue
+                sync_running = False
+                sync_button.config(state='normal')
+                if kind == 'error':
+                    sync_status_var.set('解析・補正を中止しました')
+                    messagebox.showerror('AI音ズレ補正', value)
+                else:
+                    result, destination = value
+                    text = (f'音声補正: {result.correction_ms:+d} ms（＋は遅延／−は前倒し）\n'
+                            f'相関: {result.correlation:.2f} / 一致区間: {result.windows}\n'
+                            f'保存先: {destination}')
+                    sync_status_var.set(f'完了: 音声補正 {result.correction_ms:+d} ms')
+                    messagebox.showinfo('AI音ズレ補正完了', text)
+                return
+        except queue.Empty:
+            parent.after(100, poll)
+
+    threading.Thread(target=work, daemon=True).start()
+    parent.after(100, poll)
+
+
 def main():
     global input_path_var, output_path_var, delay_var, start_var, end_var
     global input_file_var, input_notebook, file_tab
     global qp_var, vbr_avg_var, vbr_max_var, encoding_mode_var
     global qp_entry, vbr_avg_entry, vbr_max_entry
     global crop_ratio_var, crop_enabled_var, crop_status_var
+    global sync_start_var, sync_minutes_var, sync_status_var, sync_button
 
     root = tk.Tk()
     root.title("動画一括MP4変換(AV1 GPU CQ/QP/VBR/音量正規化/副音声対応)")
@@ -355,6 +415,9 @@ def main():
     crop_enabled_var = tk.BooleanVar(value=False)
     crop_status_var = tk.StringVar(value='未指定：範囲を指定してください')
     crop_ratio_var.trace_add('write', change_crop_ratio)
+    sync_start_var = tk.StringVar(value='')
+    sync_minutes_var = tk.StringVar(value='')
+    sync_status_var = tk.StringVar(value='未解析')
 
     input_notebook = ttk.Notebook(root)
     input_notebook.grid(row=0, column=0, columnspan=3, sticky='ew', padx=8, pady=8)
@@ -414,8 +477,28 @@ def main():
     tk.Button(crop_frame, text='範囲を指定', command=lambda: select_crop(root)).grid(row=0, column=2)
     tk.Label(crop_frame, textvariable=crop_status_var).grid(row=1, column=0, columnspan=3)
     tk.Label(crop_frame, text='主画面全体＝動画全体として対応します。映像の読み込み・表示は行いません。\n画面と動画の縦横比が異なる場合は、切り抜き後に選択比率へ補正します。').grid(row=2, column=0, columnspan=3)
+    sync_frame = tk.LabelFrame(file_tab, text='AI音ズレ解析・自動補正（口の動き／全編共通）')
+    sync_frame.grid(row=4, column=0, columnspan=3, sticky='ew', padx=8, pady=8)
+    tk.Label(sync_frame, text='解析開始 hh:mm:ss（空欄＝先頭）').grid(row=0, column=0)
+    tk.Entry(sync_frame, textvariable=sync_start_var, width=14).grid(row=0, column=1)
+    tk.Label(sync_frame, text='解析時間 分（空欄＝末尾まで）').grid(row=1, column=0)
+    tk.Entry(sync_frame, textvariable=sync_minutes_var, width=14).grid(row=1, column=1)
+    sync_button = tk.Button(sync_frame, text='解析して補正動画を保存', command=lambda: start_audio_sync(root))
+    sync_button.grid(row=2, column=0, columnspan=2)
+    tk.Label(sync_frame, textvariable=sync_status_var, wraplength=520).grid(row=3, column=0, columnspan=2)
+    tk.Label(sync_frame, text='未指定＝全動画を解析。10秒以上／探索±3秒。顔が明瞭な単独歌唱・台詞を推奨。\n'
+             '判定困難時は保存しません。足音・部分ズレ・徐々に増えるズレは非対応。\n'
+             '元動画を残し、出力先/editMovieへ別名MKVで全編保存（映像コピー／全音声補正）。\n'
+             '上のカット・切り抜き、および手動遅延・エンコード設定は適用しません。').grid(row=4, column=0, columnspan=2)
     tk.Button(root, text="変換開始", command=process).grid(row=11, column=1)
 
+    def close():
+        if sync_running:
+            messagebox.showinfo('AI音ズレ補正', '解析・保存が完了してから終了してください')
+        else:
+            root.destroy()
+
+    root.protocol('WM_DELETE_WINDOW', close)
     root.mainloop()
 
 if __name__ == '__main__':
