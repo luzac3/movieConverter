@@ -6,6 +6,142 @@ from tkinter import filedialog, messagebox
 
 VIDEO_EXTS = ('.mp4', '.mov', '.avi', '.mkv', '.wmv', '.flv','.mpg','.m2ts')
 
+CROP_RATIOS = {'16:9': (16, 9), '9:16': (9, 16), '1:1': (1, 1), '4:3': (4, 3)}
+crop_selection = None
+
+def fit_crop_rect(x, y, width, screen_width, screen_height, ratio):
+    aspect = ratio[0] / ratio[1]
+    maximum = min(screen_width, screen_height * aspect)
+    width = max(min(120, maximum), min(width, maximum))
+    height = width / aspect
+    x = max(0, min(x, screen_width - width))
+    y = max(0, min(y, screen_height - height))
+    return x, y, width, height
+
+def get_crop_filter(width, height, selection):
+    x, y, w, h, ratio_name = selection
+    if ratio_name not in CROP_RATIOS or not (
+        0 <= x < 1 and 0 <= y < 1 and 0 < w <= 1 and 0 < h <= 1
+        and x + w <= 1.000001 and y + h <= 1.000001
+    ):
+        raise ValueError("切り抜き範囲が不正です")
+    crop_width = min(width // 2 * 2, int(width * w) // 2 * 2)
+    crop_height = min(height // 2 * 2, int(height * h) // 2 * 2)
+    rw, rh = CROP_RATIOS[ratio_name]
+    units = min(crop_width // rw, crop_height // rh) // 2 * 2
+    if units < 2:
+        raise ValueError("切り抜き範囲が小さすぎます")
+    left = min(int(width * x) // 2 * 2, width - crop_width)
+    top = min(int(height * y) // 2 * 2, height - crop_height)
+    return (f'bwdif=mode=0,crop={crop_width}:{crop_height}:{left}:{top},'
+            f'scale={rw * units}:{rh * units},setsar=1')
+
+def get_video_crop_filter(input_file, selection):
+    probe = ffmpeg.probe(input_file)
+    stream = next((s for s in probe['streams'] if s['codec_type'] == 'video'), None)
+    if stream is None:
+        raise ValueError("映像ストリームがありません")
+    width, height = int(stream['width']), int(stream['height'])
+    rotation = float(stream.get('tags', {}).get('rotate', 0))
+    for data in stream.get('side_data_list', []):
+        if 'rotation' in data:
+            rotation = float(data['rotation'])
+    if round(rotation) % 180 == 90:
+        width, height = height, width
+    return get_crop_filter(width, height, selection)
+
+class CropOverlay(tk.Toplevel):
+    def __init__(self, parent, ratio_name, selection=None):
+        super().__init__(parent)
+        self.withdraw()
+        self.result = None
+        self.ratio_name = ratio_name
+        self.ratio = CROP_RATIOS[ratio_name]
+        self.screen_width = self.winfo_screenwidth()
+        self.screen_height = self.winfo_screenheight()
+        self.overrideredirect(True)
+        self.attributes('-topmost', True)
+        self.attributes('-transparentcolor', '#010203')
+        self.geometry(f'{self.screen_width}x{self.screen_height}+0+0')
+        self.canvas = tk.Canvas(self, bg='#010203', highlightthickness=0)
+        self.canvas.pack(fill='both', expand=True)
+        width = min(self.screen_width * .5, self.screen_height * .5 * self.ratio[0] / self.ratio[1])
+        x, y = (self.screen_width - width) / 2, self.screen_height / 4
+        if selection:
+            x, y = selection[0] * self.screen_width, selection[1] * self.screen_height
+            width = selection[2] * self.screen_width
+        self.rect = fit_crop_rect(x, y, width, self.screen_width, self.screen_height, self.ratio)
+        toolbar = tk.Frame(self.canvas, bg='white')
+        tk.Label(toolbar, text=f'{ratio_name}  枠の縁：移動／右下：サイズ変更', bg='white').pack(side='left')
+        tk.Button(toolbar, text='確定 (Enter)', command=self.confirm).pack(side='left')
+        tk.Button(toolbar, text='キャンセル (Esc)', command=self.destroy).pack(side='left')
+        self.canvas.create_window(self.screen_width / 2, 0, anchor='n', window=toolbar)
+        self.canvas.tag_bind('move', '<ButtonPress-1>', lambda e: self.start_drag(e, False))
+        self.canvas.tag_bind('resize', '<ButtonPress-1>', lambda e: self.start_drag(e, True))
+        self.canvas.bind('<B1-Motion>', self.drag)
+        self.canvas.bind('<ButtonRelease-1>', self.end_drag)
+        self.bind('<Return>', lambda e: self.confirm())
+        self.bind('<Escape>', lambda e: self.destroy())
+        self.drag_origin = None
+        self.draw()
+        self.deiconify()
+        self.focus_force()
+
+    def draw(self):
+        self.canvas.delete('selection')
+        x, y, width, height = self.rect
+        self.canvas.create_rectangle(x + 3, y + 3, x + width - 3, y + height - 3,
+                                     outline='#ff6600', width=6, tags=('selection', 'move'))
+        self.canvas.create_text(x + 10, y + 14, anchor='w', fill='#ff6600',
+                                text=f'{self.ratio_name}  {round(width)} × {round(height)}',
+                                tags=('selection', 'move'))
+        self.canvas.create_rectangle(x + width - 18, y + height - 18,
+                                     x + width - 2, y + height - 2,
+                                     fill='#ff6600', outline='white', tags=('selection', 'resize'))
+
+    def start_drag(self, event, resizing):
+        self.drag_origin = (event.x_root, event.y_root, self.rect, resizing)
+
+    def drag(self, event):
+        if self.drag_origin is None:
+            return
+        start_x, start_y, rect, resizing = self.drag_origin
+        x, y, width, height = rect
+        dx, dy = event.x_root - start_x, event.y_root - start_y
+        if resizing:
+            aspect = self.ratio[0] / self.ratio[1]
+            width += (dx + dy / aspect) / (1 + 1 / aspect ** 2)
+            width = min(width, self.screen_width - x, (self.screen_height - y) * aspect)
+        else:
+            x, y = x + dx, y + dy
+        self.rect = fit_crop_rect(x, y, width, self.screen_width, self.screen_height, self.ratio)
+        self.draw()
+
+    def end_drag(self, event):
+        self.drag_origin = None
+
+    def confirm(self):
+        x, y, width, height = self.rect
+        self.result = (x / self.screen_width, y / self.screen_height,
+                       width / self.screen_width, height / self.screen_height, self.ratio_name)
+        self.destroy()
+
+def select_crop(parent):
+    global crop_selection
+    overlay = CropOverlay(parent, crop_ratio_var.get(), crop_selection)
+    parent.wait_window(overlay)
+    if overlay.result is not None:
+        crop_selection = overlay.result
+        crop_enabled_var.set(True)
+        x, y, width, height, ratio = crop_selection
+        crop_status_var.set(f'{ratio}  左{x:.1%}／上{y:.1%}／幅{width:.1%}／高さ{height:.1%}')
+
+def change_crop_ratio(*args):
+    global crop_selection
+    crop_selection = None
+    crop_enabled_var.set(False)
+    crop_status_var.set('未指定：範囲を指定してください')
+
 def select_input_dir():
     path = filedialog.askdirectory()
     if path:
@@ -55,9 +191,10 @@ def get_rate_control_options(mode, quality, vbr_avg, vbr_max):
         return {'rc': 'vbr', 'b:v': vbr_avg, 'maxrate': vbr_max}
     raise ValueError("エンコーディングモードが不正です")
 
-def convert_video(in_file, out_file, delay, start, end, mode, qp, vbr_avg, vbr_max):
+def convert_video(in_file, out_file, delay, start, end, mode, qp, vbr_avg, vbr_max, crop=None):
     # GPU単一パスエンコード、音声正規化、AAC変換、副音声保持
     rate_control_options = get_rate_control_options(mode, qp, vbr_avg, vbr_max)
+    video_filter = get_video_crop_filter(in_file, crop) if crop is not None else 'bwdif=mode=0'
     audio_streams = get_audio_streams(in_file)
     input_kwargs = {}
     if start:
@@ -97,7 +234,7 @@ def convert_video(in_file, out_file, delay, start, end, mode, qp, vbr_avg, vbr_m
     # エンコードモードに応じて設定
     output_kwargs = {
         'vcodec': 'av1_nvenc',
-        'vf': 'bwdif=mode=0',
+        'vf': video_filter,
         'acodec': 'aac',
         'ar': 48000,
         'movflags': '+faststart',
@@ -133,6 +270,11 @@ def process():
     qp = qp_var.get()
     vbr_avg = vbr_avg_var.get()
     vbr_max = vbr_max_var.get()
+    crop = crop_selection if crop_enabled_var.get() else None
+
+    if crop_enabled_var.get() and crop is None:
+        messagebox.showerror("エラー", "切り抜き範囲を指定してください")
+        return
 
     if not input_dir or not output_dir:
         messagebox.showerror("エラー", "入力・出力フォルダを指定してください")
@@ -153,7 +295,7 @@ def process():
             out_file = os.path.join(out_dir, os.path.splitext(file)[0] + ".mp4")
             if file.lower().endswith(VIDEO_EXTS):
                 try:
-                    convert_video(in_file, out_file, delay, start, end, mode, qp, vbr_avg, vbr_max)
+                    convert_video(in_file, out_file, delay, start, end, mode, qp, vbr_avg, vbr_max, crop=crop)
                 except Exception as e:
                     messagebox.showerror("変換エラー", f"{in_file} の変換に失敗しました\n{e}")
             else:
@@ -165,6 +307,7 @@ def main():
     global input_path_var, output_path_var, delay_var, start_var, end_var
     global qp_var, vbr_avg_var, vbr_max_var, encoding_mode_var
     global qp_entry, vbr_avg_entry, vbr_max_entry
+    global crop_ratio_var, crop_enabled_var, crop_status_var
 
     root = tk.Tk()
     root.title("動画一括MP4変換(AV1 GPU CQ/QP/VBR/音量正規化/副音声対応)")
@@ -178,6 +321,10 @@ def main():
     vbr_avg_var = tk.StringVar(value="2000k")
     vbr_max_var = tk.StringVar(value="4000k")
     encoding_mode_var = tk.StringVar(value='cq')
+    crop_ratio_var = tk.StringVar(value='16:9')
+    crop_enabled_var = tk.BooleanVar(value=False)
+    crop_status_var = tk.StringVar(value='未指定：範囲を指定してください')
+    crop_ratio_var.trace_add('write', change_crop_ratio)
 
     tk.Label(root, text="入力フォルダ").grid(row=0, column=0)
     tk.Entry(root, textvariable=input_path_var, width=40).grid(row=0, column=1)
@@ -219,7 +366,14 @@ def main():
     vbr_max_entry.grid(row=8, column=1)
 
     tk.Label(root, text="CQは画質目標に応じて容量が変動します。CQとQPの同じ値は同じ画質ではありません。\nまずCQ 24で確認し、画質優先なら値を下げ、容量優先なら上げてください。").grid(row=9, column=0, columnspan=3)
-    tk.Button(root, text="変換開始", command=process).grid(row=10, column=1)
+    crop_frame = tk.LabelFrame(root, text='画面上の枠で切り抜き範囲を指定')
+    crop_frame.grid(row=10, column=0, columnspan=3, sticky='ew', padx=8, pady=8)
+    tk.Checkbutton(crop_frame, text='切り抜きを適用', variable=crop_enabled_var).grid(row=0, column=0)
+    tk.OptionMenu(crop_frame, crop_ratio_var, *CROP_RATIOS).grid(row=0, column=1)
+    tk.Button(crop_frame, text='範囲を指定', command=lambda: select_crop(root)).grid(row=0, column=2)
+    tk.Label(crop_frame, textvariable=crop_status_var).grid(row=1, column=0, columnspan=3)
+    tk.Label(crop_frame, text='主画面全体＝動画全体として対応します。映像の読み込み・表示は行いません。\n画面と動画の縦横比が異なる場合は、切り抜き後に選択比率へ補正します。').grid(row=2, column=0, columnspan=3)
+    tk.Button(root, text="変換開始", command=process).grid(row=11, column=1)
 
     root.mainloop()
 

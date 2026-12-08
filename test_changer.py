@@ -103,6 +103,110 @@ class ConversionTests(unittest.TestCase):
         probe.assert_not_called()
 
 
+class CropTests(unittest.TestCase):
+    def test_frame_keeps_ratio_and_stays_on_screen(self):
+        for ratio in changer.CROP_RATIOS.values():
+            for x, y, width in ((-100, -200, 1), (2000, 1500, 10000), (100, 200, 400)):
+                with self.subTest(ratio=ratio, x=x, y=y, width=width):
+                    left, top, w, h = changer.fit_crop_rect(x, y, width, 1920, 1080, ratio)
+                    self.assertGreaterEqual(left, 0)
+                    self.assertGreaterEqual(top, 0)
+                    self.assertLessEqual(left + w, 1920)
+                    self.assertLessEqual(top + h, 1080)
+                    self.assertAlmostEqual(w / h, ratio[0] / ratio[1])
+
+    def test_filter_maps_screen_percentages_to_video_pixels(self):
+        self.assertEqual(
+            changer.get_crop_filter(1920, 1080, (.25, .25, .5, .5, '16:9')),
+            'bwdif=mode=0,crop=960:540:480:270,scale=960:540,setsar=1',
+        )
+
+    def test_different_source_aspect_is_scaled_to_selected_ratio(self):
+        self.assertEqual(
+            changer.get_crop_filter(1440, 1080, (.25, .25, .5, .5, '16:9')),
+            'bwdif=mode=0,crop=720:540:360:270,scale=704:396,setsar=1',
+        )
+
+    def test_output_is_even_and_has_exact_ratio(self):
+        for name, (rw, rh) in changer.CROP_RATIOS.items():
+            with self.subTest(ratio=name):
+                filters = changer.get_crop_filter(1919, 1079, (0, 0, 1, 1, name))
+                scale = filters.split('scale=')[1].split(',')[0]
+                width, height = map(int, scale.split(':'))
+                self.assertEqual(width % 2, 0)
+                self.assertEqual(height % 2, 0)
+                self.assertEqual(width * rh, height * rw)
+                self.assertLessEqual(width, 1919)
+                self.assertLessEqual(height, 1079)
+
+    def test_invalid_or_tiny_selection_is_rejected(self):
+        for selection in (
+            (-.1, 0, .5, .5, '16:9'), (0, 0, 0, .5, '16:9'),
+            (.8, 0, .5, .5, '16:9'), (0, 0, .5, .5, 'unknown'),
+            (0, 0, .001, .001, '16:9'),
+        ):
+            with self.subTest(selection=selection):
+                with self.assertRaises(ValueError):
+                    changer.get_crop_filter(1920, 1080, selection)
+
+    def test_rotated_video_uses_display_dimensions(self):
+        probe = {'streams': [{'codec_type': 'video', 'width': 1920, 'height': 1080,
+                              'side_data_list': [{'rotation': -90}]}]}
+        with patch.object(changer.ffmpeg, 'probe', return_value=probe):
+            filters = changer.get_video_crop_filter('input.mp4', (0, 0, 1, 1, '9:16'))
+        self.assertEqual(filters, 'bwdif=mode=0,crop=1080:1920:0:0,scale=1080:1920,setsar=1')
+
+    def test_missing_video_is_rejected(self):
+        with patch.object(changer.ffmpeg, 'probe', return_value={'streams': []}):
+            with self.assertRaises(ValueError):
+                changer.get_video_crop_filter('audio.mp4', (0, 0, 1, 1, '1:1'))
+
+    def test_crop_conversion_preserves_audio_and_encoding(self):
+        probe = {'streams': [{'codec_type': 'video', 'width': 1920, 'height': 1080}]}
+        with patch.object(changer.ffmpeg, 'probe', return_value=probe):
+            with patch.object(changer, 'get_audio_streams', return_value=[1, 2]):
+                with patch.object(changer.ffmpeg, 'run') as run:
+                    changer.convert_video('input.mp4', 'output.mp4', '120', '', '',
+                                          'cq', '24', '', '', crop=(.25, .25, .5, .5, '16:9'))
+        args = ffmpeg.compile(run.call_args.args[0])
+        self.assertEqual(args[args.index('-vf') + 1],
+                         'bwdif=mode=0,crop=960:540:480:270,scale=960:540,setsar=1')
+        self.assertEqual(args[args.index('-cq') + 1], '24')
+        filters = args[args.index('-filter_complex') + 1]
+        self.assertEqual(filters.count('loudnorm='), 2)
+        self.assertEqual(filters.count('adelay='), 1)
+
+    def test_confirm_normalizes_coordinates(self):
+        overlay = Mock(rect=(480, 270, 960, 540), screen_width=1920,
+                       screen_height=1080, ratio_name='16:9')
+        changer.CropOverlay.confirm(overlay)
+        self.assertEqual(overlay.result, (.25, .25, .5, .5, '16:9'))
+        overlay.destroy.assert_called_once()
+
+    def test_drag_move_is_clamped(self):
+        overlay = Mock(drag_origin=(0, 0, (480, 270, 960, 540), False),
+                       screen_width=1920, screen_height=1080, ratio=(16, 9))
+        changer.CropOverlay.drag(overlay, Mock(x_root=3000, y_root=-2000))
+        self.assertEqual(overlay.rect, (960, 0, 960, 540))
+
+    def test_resize_preserves_origin_and_aspect(self):
+        overlay = Mock(drag_origin=(0, 0, (480, 270, 960, 540), True),
+                       screen_width=1920, screen_height=1080, ratio=(16, 9))
+        changer.CropOverlay.drag(overlay, Mock(x_root=3000, y_root=2000))
+        self.assertEqual(overlay.rect[:2], (480, 270))
+        self.assertAlmostEqual(overlay.rect[2] / overlay.rect[3], 16 / 9)
+        self.assertLessEqual(overlay.rect[1] + overlay.rect[3], 1080)
+
+    def test_cancel_keeps_previous_selection(self):
+        previous = (.25, .25, .5, .5, '16:9')
+        ratio = Mock()
+        ratio.get.return_value = '16:9'
+        with patch.multiple(changer, create=True, crop_selection=previous, crop_ratio_var=ratio):
+            with patch.object(changer, 'CropOverlay', return_value=Mock(result=None)):
+                changer.select_crop(Mock())
+            self.assertEqual(changer.crop_selection, previous)
+
+
 class EncodingModeTests(unittest.TestCase):
     def test_quality_and_bitrate_field_states(self):
         for mode in ('cq', 'qp', 'vbr'):
