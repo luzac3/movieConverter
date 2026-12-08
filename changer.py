@@ -4,7 +4,7 @@ import ffmpeg
 import tkinter as tk
 from tkinter import filedialog, messagebox
 
-VIDEO_EXTS = ('.mp4', '.mov', '.avi', '.mkv', '.wmv', '.flv')
+VIDEO_EXTS = ('.mp4', '.mov', '.avi', '.mkv', '.wmv', '.flv','.mpg','.m2ts')
 
 def select_input_dir():
     path = filedialog.askdirectory()
@@ -26,9 +26,19 @@ def get_audio_streams(input_file):
         print(f"ffprobe error: {e}")
         return []
 
-def convert_video(in_file, out_file, delay, start, end, bitrate):
-    # 2Passエンコード、音声正規化、AAC変換、副音声保持
-    tmp_file = out_file + ".tmp.mp4"
+def update_encoding_mode():
+    # ラジオボタン選択に応じてフォーム有効/無効を切り替え
+    if encoding_mode_var.get() == 'qp':
+        qp_entry.config(state='normal')
+        vbr_avg_entry.config(state='disabled')
+        vbr_max_entry.config(state='disabled')
+    else:
+        qp_entry.config(state='disabled')
+        vbr_avg_entry.config(state='normal')
+        vbr_max_entry.config(state='normal')
+
+def convert_video(in_file, out_file, delay, start, end, mode, qp, vbr_avg, vbr_max):
+    # GPU単一パスエンコード、音声正規化、AAC変換、副音声保持
     audio_streams = get_audio_streams(in_file)
     input_kwargs = {}
     if start:
@@ -54,25 +64,7 @@ def convert_video(in_file, out_file, delay, start, end, bitrate):
     # ラウドネス正規化
     audios = [a.filter('loudnorm', I='-16', TP='-1.5', LRA='11') for a in audios]
 
-
-    # 1st pass: 音声なし、出力先はnull
-    stream1 = ffmpeg.input(in_file, **input_kwargs).output(
-        'null',
-        vcodec='libx264',
-        video_bitrate=bitrate,
-        an=None,  # 音声なし
-        passlogfile=tmp_file + '.log',
-        pass_='1',
-        f='null'
-    )
-    try:
-        ffmpeg.run(stream1, overwrite_output=True, quiet=False, capture_stderr=True)
-    except ffmpeg.Error as e:
-        # エラーメッセージをコンソールに出力
-        print("FFmpeg Error Output:")
-        print(e.stderr.decode('utf8'))
-
-    # 2nd pass: 音声あり、正規化・遅延処理
+    # GPU エンコード: 音声あり、正規化・遅延処理
     input_stream = ffmpeg.input(in_file, **input_kwargs)
     video = input_stream.video
     audios = []
@@ -83,29 +75,38 @@ def convert_video(in_file, out_file, delay, start, end, bitrate):
         a = a.filter('loudnorm', I='-16', TP='-1.5', LRA='11')
         audios.append(a)
 
-    stream2 = ffmpeg.output(
+    # エンコードモードに応じて設定
+    output_kwargs = {
+        'vcodec': 'av1_nvenc',
+        'vf': 'bwdif=mode=0',
+        'acodec': 'aac',
+        'ar': 48000,
+        'movflags': '+faststart',
+        'preset': 'p7'
+    }
+
+    if mode == 'qp':
+        output_kwargs['qp'] = int(qp)
+    else:
+        output_kwargs['b:v'] = vbr_avg
+        output_kwargs['maxrate'] = vbr_max
+
+    stream = ffmpeg.output(
         video,
         *audios,
-        tmp_file,
-        vcodec='libx264',
-        video_bitrate=bitrate,
-        acodec='aac',
-        ar=48000,
-        movflags='+faststart',
-        # map=['0:v'] + ['0:a:{}'.format(idx) for idx in audio_streams],
-        passlogfile=tmp_file + '.log'
+        out_file,
+        **output_kwargs
     )
-    stream2 = stream2.overwrite_output().global_args('-pass', '2')
 
     try:
-        ffmpeg.run(stream2)
+        ffmpeg.run(stream.overwrite_output())
     except ffmpeg.Error as e:
         # エラーメッセージをコンソールに出力
         print("FFmpeg Error Output:")
-        print(e.stderr.decode('utf8'))
-
-    # パスファイル名をリネーム
-    shutil.move(tmp_file, out_file)
+        if e.stderr:
+            print(e.stderr.decode('utf8'))
+        else:
+            print(str(e))
 
 def process():
     input_dir = input_path_var.get()
@@ -113,10 +114,21 @@ def process():
     delay = delay_var.get()
     start = start_var.get()
     end = end_var.get()
-    bitrate = bitrate_var.get()
+    mode = encoding_mode_var.get()
+    qp = qp_var.get()
+    vbr_avg = vbr_avg_var.get()
+    vbr_max = vbr_max_var.get()
 
-    if not input_dir or not output_dir or not bitrate:
-        messagebox.showerror("エラー", "入力・出力フォルダとビットレートを指定してください")
+    if not input_dir or not output_dir:
+        messagebox.showerror("エラー", "入力・出力フォルダを指定してください")
+        return
+
+    if mode == 'qp' and not qp:
+        messagebox.showerror("エラー", "QP値を指定してください")
+        return
+
+    if mode == 'vbr' and (not vbr_avg or not vbr_max):
+        messagebox.showerror("エラー", "VBRの平均と最大ビットレートを指定してください")
         return
 
     for root, _, files in os.walk(input_dir):
@@ -128,7 +140,7 @@ def process():
             out_file = os.path.join(out_dir, os.path.splitext(file)[0] + ".mp4")
             if file.lower().endswith(VIDEO_EXTS):
                 try:
-                    convert_video(in_file, out_file, delay, start, end, bitrate)
+                    convert_video(in_file, out_file, delay, start, end, mode, qp, vbr_avg, vbr_max)
                 except Exception as e:
                     messagebox.showerror("変換エラー", f"{in_file} の変換に失敗しました\n{e}")
             else:
@@ -137,14 +149,17 @@ def process():
     messagebox.showinfo("完了", "変換が完了しました")
 
 root = tk.Tk()
-root.title("動画一括MP4変換(2Pass/音量正規化/副音声対応)")
+root.title("動画一括MP4変換(AV1 GPU QP/VBR/音量正規化/副音声対応)")
 
 input_path_var = tk.StringVar(value="")
 output_path_var = tk.StringVar(value="")
 delay_var = tk.StringVar(value="0")
 start_var = tk.StringVar(value="00:00:00")
 end_var = tk.StringVar(value="")
-bitrate_var = tk.StringVar(value="2000k")
+qp_var = tk.StringVar(value="24")
+vbr_avg_var = tk.StringVar(value="2000k")
+vbr_max_var = tk.StringVar(value="4000k")
+encoding_mode_var = tk.StringVar(value='qp')
 
 tk.Label(root, text="入力フォルダ").grid(row=0, column=0)
 tk.Entry(root, textvariable=input_path_var, width=40).grid(row=0, column=1)
@@ -163,9 +178,25 @@ tk.Entry(root, textvariable=start_var).grid(row=3, column=1)
 tk.Label(root, text="サンプリング終了時間(例: 00:00:30)").grid(row=4, column=0)
 tk.Entry(root, textvariable=end_var).grid(row=4, column=1)
 
-tk.Label(root, text="映像ビットレート(例: 2000k)").grid(row=5, column=0)
-tk.Entry(root, textvariable=bitrate_var).grid(row=5, column=1)
+# エンコーディングモード選択
+tk.Label(root, text="エンコーディングモード").grid(row=5, column=0)
+tk.Radiobutton(root, text="QP (品質ベース)", variable=encoding_mode_var, value='qp', command=update_encoding_mode).grid(row=5, column=1, sticky='w')
+tk.Radiobutton(root, text="VBR (ビットレートベース)", variable=encoding_mode_var, value='vbr', command=update_encoding_mode).grid(row=5, column=2, sticky='w')
 
-tk.Button(root, text="変換開始", command=process).grid(row=6, column=1)
+# QP設定
+tk.Label(root, text="QP値(0-63、低いほど高品質)").grid(row=6, column=0)
+qp_entry = tk.Entry(root, textvariable=qp_var)
+qp_entry.grid(row=6, column=1)
+
+# VBR設定
+tk.Label(root, text="平均ビットレート(例: 2000k)").grid(row=7, column=0)
+vbr_avg_entry = tk.Entry(root, textvariable=vbr_avg_var, state='disabled')
+vbr_avg_entry.grid(row=7, column=1)
+
+tk.Label(root, text="最大ビットレート(例: 4000k)").grid(row=8, column=0)
+vbr_max_entry = tk.Entry(root, textvariable=vbr_max_var, state='disabled')
+vbr_max_entry.grid(row=8, column=1)
+
+tk.Button(root, text="変換開始", command=process).grid(row=9, column=1)
 
 root.mainloop()
