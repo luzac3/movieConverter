@@ -103,6 +103,43 @@ class ConversionTests(unittest.TestCase):
                 )
         probe.assert_not_called()
 
+    def test_ai_correction_replaces_manual_delay_for_every_audio(self):
+        for correction in (-400, 0, 400):
+            with self.subTest(correction=correction):
+                with patch.object(changer, 'get_audio_streams', return_value=[1, 2]):
+                    with patch.object(changer.ffmpeg, 'run') as run:
+                        changer.convert_video('input.mp4', 'output.mp4', '999', '00:00:10',
+                                              '00:00:30', 'cq', '24', '', '',
+                                              sync_correction=correction)
+                args = ffmpeg.compile(run.call_args.args[0])
+                filters = args[args.index('-filter_complex') + 1]
+                self.assertIn('-shortest', args)
+                self.assertEqual(filters.count('apad'), 2)
+                self.assertEqual(filters.count('loudnorm='), 2)
+                self.assertNotIn('999', filters)
+                self.assertEqual(args[args.index('-ss') + 1], '00:00:10')
+                self.assertEqual(args[args.index('-vcodec') + 1], 'av1_nvenc')
+                if correction > 0:
+                    self.assertEqual(filters.count('adelay=all=1:delays=400'), 2)
+                elif correction < 0:
+                    self.assertEqual(filters.count('atrim=start=0.4'), 2)
+                    self.assertEqual(filters.count('asetpts=PTS-STARTPTS'), 2)
+                else:
+                    self.assertNotIn('adelay', filters)
+                    self.assertNotIn('atrim', filters)
+
+    def test_ffmpeg_failure_is_propagated(self):
+        with patch.object(changer, 'get_audio_streams', return_value=[]):
+            with patch.object(changer.ffmpeg, 'run', side_effect=ffmpeg.Error('ffmpeg', b'', b'failed')):
+                with self.assertRaises(ffmpeg.Error):
+                    changer.convert_video('input.mp4', 'output.mp4', '0', '', '', 'cq', '24', '', '')
+
+    def test_invalid_ai_correction_is_rejected(self):
+        for value in (float('nan'), 3001, -3001, '400'):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                changer.convert_video('input.mp4', 'output.mp4', '0', '', '', 'cq', '24', '', '',
+                                      sync_correction=value)
+
 
 class CropOverlayTests(unittest.TestCase):
     def setUp(self):
@@ -262,6 +299,7 @@ class InputModeTests(unittest.TestCase):
             'encoding_mode_var': 'cq', 'qp_var': '24',
             'vbr_avg_var': '2000k', 'vbr_max_var': '4000k',
             'crop_enabled_var': True,
+            'sync_enabled_var': False, 'sync_start_var': '00:00:20', 'sync_minutes_var': '1.5',
         }
         self.variables = {name: Mock() for name in values}
         for name, value in values.items():
@@ -272,6 +310,7 @@ class InputModeTests(unittest.TestCase):
         self.addCleanup(patch.stopall)
         patch.multiple(changer, create=True, **self.variables,
                        input_notebook=self.notebook, file_tab='file_tab',
+                       sync_running=False, convert_button=Mock(),
                        crop_selection=self.crop).start()
         self.convert = patch.object(changer, 'convert_video').start()
         self.messages = patch.object(changer, 'messagebox').start()
@@ -294,6 +333,48 @@ class InputModeTests(unittest.TestCase):
         self.copy.assert_not_called()
         self.messages.showerror.assert_not_called()
         self.messages.showinfo.assert_called_once()
+
+    def test_ai_option_passes_snapshot_to_analysis_before_converting(self):
+        self.variables['sync_enabled_var'].get.return_value = True
+        with patch.object(changer, 'start_audio_sync') as analyze:
+            changer.process()
+        args = analyze.call_args.args
+        self.assertEqual(args[1], dict(in_file='source.mov', delay='120', start='00:00:10',
+                                      end='00:00:30', mode='cq', qp='24', vbr_avg='2000k',
+                                      vbr_max='4000k', crop=self.crop))
+        self.assertEqual(args[2:], (os.path.join('output', 'editMovie'), 20, 90))
+        self.convert.assert_not_called()
+        self.makedirs.assert_not_called()
+
+    def test_ai_range_is_validated_only_when_enabled(self):
+        self.variables['sync_enabled_var'].get.return_value = True
+        self.variables['sync_start_var'].get.return_value = 'bad'
+        with patch.object(changer, 'start_audio_sync') as analyze:
+            changer.process()
+        analyze.assert_not_called()
+        self.convert.assert_not_called()
+        self.messages.showerror.assert_called_once()
+
+    def test_disabled_ai_ignores_invalid_analysis_range(self):
+        self.variables['sync_start_var'].get.return_value = 'bad'
+        with patch.object(changer, 'start_audio_sync') as analyze:
+            changer.process()
+        analyze.assert_not_called()
+        self.convert.assert_called_once()
+
+    def test_folder_mode_never_uses_ai(self):
+        self.notebook.select.return_value = 'folder_tab'
+        self.variables['sync_enabled_var'].get.return_value = True
+        self.variables['sync_start_var'].get.return_value = 'bad'
+        with patch.object(changer, 'start_audio_sync') as analyze:
+            changer.process()
+        analyze.assert_not_called()
+        self.assertEqual(self.convert.call_count, 2)
+
+    def test_process_does_not_reenter_during_ai_pipeline(self):
+        changer.sync_running = True
+        changer.process()
+        self.convert.assert_not_called()
 
     def test_folder_conversion_ignores_file_edits_and_preserves_hierarchy(self):
         self.notebook.select.return_value = 'folder_tab'

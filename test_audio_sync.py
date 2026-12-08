@@ -191,6 +191,12 @@ class WorkflowTests(unittest.TestCase):
                                      return_value=audio_sync.SyncResult(-400, .8, 3)).start()
         self.save = patch.object(audio_sync, 'save_corrected', return_value='result.mkv').start()
 
+    def test_analysis_only_returns_correction_without_saving(self):
+        result = audio_sync.analyze_sync('source.mp4', 30, 200)
+        self.assertEqual(result, audio_sync.SyncResult(-400, .8, 3))
+        self.assertEqual(self.audio.call_args.args[1:3], (30, 70))
+        self.save.assert_not_called()
+
     def test_analysis_range_does_not_trim_output(self):
         result, destination = audio_sync.analyze_and_correct('source.mp4', 'output', 30, 200)
         self.assertEqual(self.audio.call_args.args[1:3], (30, 70))
@@ -239,57 +245,114 @@ class ModelTests(unittest.TestCase):
 class GuiSyncTests(unittest.TestCase):
     def setUp(self):
         self.addCleanup(patch.stopall)
-        values = {'input_file_var': 'source.mp4', 'output_path_var': 'output',
-                  'sync_start_var': '00:00:20', 'sync_minutes_var': '1.5'}
-        variables = {name: Mock() for name in values}
-        for name, value in values.items():
-            variables[name].get.return_value = value
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.directory = Path(temporary.name)
+        self.source = self.directory / 'source.mp4'
+        self.source.write_bytes(b'original')
+        self.output = self.directory / 'editMovie'
+        self.conversion = dict(in_file=str(self.source), delay='999', start='00:00:10',
+                               end='00:00:30', mode='cq', qp='24', vbr_avg='', vbr_max='',
+                               crop=(.25, .25, .5, .5, '16:9'))
         self.button, self.status = Mock(), Mock()
-        patch.multiple(changer, create=True, **variables, sync_running=False,
-                       sync_button=self.button, sync_status_var=self.status).start()
-        patch.object(changer.os.path, 'isfile', return_value=True).start()
+        self.delay = Mock()
+        patch.multiple(changer, create=True, sync_running=False, delay_var=self.delay,
+                       convert_button=self.button, sync_status_var=self.status).start()
         self.messages = patch.object(changer, 'messagebox').start()
         self.worker = patch.object(changer.threading, 'Thread').start()
-        self.analyze = patch.object(changer.audio_sync, 'analyze_and_correct',
-                                    return_value=(audio_sync.SyncResult(-400, .8, 3), 'done.mkv')).start()
+        self.analyze = patch.object(changer.audio_sync, 'analyze_sync',
+                                    return_value=audio_sync.SyncResult(-400, .8, 3)).start()
+        self.convert = patch.object(changer, 'convert_video').start()
         self.parent = Mock()
 
-    def launch_and_poll(self):
-        changer.start_audio_sync(self.parent)
-        self.worker.call_args.kwargs['target']()
+    def start(self, start=20, duration=90):
+        changer.start_audio_sync(self.parent, self.conversion, str(self.output), start, duration)
+
+    def run_worker(self):
+        kwargs = self.worker.call_args.kwargs
+        kwargs['target'](*kwargs.get('args', ()))
+
+    def poll(self):
         self.parent.after.call_args.args[1]()
 
     def test_worker_captures_range_and_result_is_reported_on_main_thread(self):
-        self.launch_and_poll()
-        self.assertEqual(self.analyze.call_args.args, ('source.mp4', 'output', 20, 90))
+        self.start()
+        self.run_worker()
+        self.assertEqual(self.analyze.call_args.args, (str(self.source), 20, 90))
+        self.convert.assert_not_called()
+        self.delay.set.assert_not_called()
+        self.poll()
+        self.delay.set.assert_called_once_with('-400')
+        self.assertTrue(changer.sync_running)
+        self.run_worker()
+        settings = self.convert.call_args.kwargs
+        self.assertEqual(settings['sync_correction'], -400)
+        self.assertEqual(settings['delay'], '-400')
+        self.assertEqual(settings['crop'], self.conversion['crop'])
+        self.assertEqual(settings['start'], '00:00:10')
+        self.assertEqual(settings['end'], '00:00:30')
+        self.assertEqual(Path(settings['out_file']).suffix, '.mp4')
+        self.poll()
         self.messages.showinfo.assert_called_once()
-        self.assertIn('done.mkv', self.messages.showinfo.call_args.args[1])
+        self.assertIn(settings['out_file'], self.messages.showinfo.call_args.args[1])
+        self.assertEqual(self.source.read_bytes(), b'original')
         self.assertFalse(changer.sync_running)
         self.button.config.assert_called_with(state='normal')
 
     def test_worker_failure_is_reported_and_button_restored(self):
         self.analyze.side_effect = audio_sync.SyncError('ambiguous')
-        self.launch_and_poll()
-        self.messages.showerror.assert_called_once_with('AI音ズレ補正', 'ambiguous')
+        self.start()
+        self.run_worker()
+        self.poll()
+        self.messages.showerror.assert_called_once_with('解析・変換エラー', 'ambiguous')
+        self.convert.assert_not_called()
+        self.delay.set.assert_not_called()
+        self.assertFalse(self.output.exists())
         self.assertFalse(changer.sync_running)
         self.button.config.assert_called_with(state='normal')
 
     def test_default_range_is_passed_to_worker(self):
-        changer.sync_start_var.get.return_value = '00:00:00'
-        changer.sync_minutes_var.get.return_value = ''
-        self.launch_and_poll()
-        self.assertEqual(self.analyze.call_args.args, ('source.mp4', 'output', 0, None))
+        self.start(0, None)
+        self.run_worker()
+        self.assertEqual(self.analyze.call_args.args, (str(self.source), 0, None))
 
     def test_reentry_does_not_start_second_worker(self):
-        changer.start_audio_sync(self.parent)
-        changer.start_audio_sync(self.parent)
+        self.start()
+        self.start()
         self.worker.assert_called_once()
 
-    def test_invalid_range_never_starts_worker(self):
-        changer.sync_start_var.get.return_value = 'bad'
-        changer.start_audio_sync(self.parent)
-        self.worker.assert_not_called()
-        self.messages.showerror.assert_called_once()
+    def test_conversion_failure_cleans_partial_output(self):
+        self.convert.side_effect = RuntimeError('encode failed')
+        self.start()
+        self.run_worker()
+        self.poll()
+        self.run_worker()
+        self.poll()
+        self.assertEqual(list(self.output.iterdir()), [])
+        self.messages.showerror.assert_called_once_with('解析・変換エラー', 'encode failed')
+        self.messages.showinfo.assert_not_called()
+        self.assertFalse(changer.sync_running)
+
+    def test_repeated_conversion_has_unique_output(self):
+        destinations = []
+        for _ in range(2):
+            self.start()
+            self.run_worker()
+            self.poll()
+            self.run_worker()
+            destinations.append(self.convert.call_args.kwargs['out_file'])
+            self.poll()
+        self.assertNotEqual(*destinations)
+
+    def test_settings_are_snapshotted(self):
+        self.start()
+        self.conversion['in_file'] = 'another.mp4'
+        self.conversion['qp'] = '63'
+        self.run_worker()
+        self.poll()
+        self.run_worker()
+        self.assertEqual(self.convert.call_args.kwargs['in_file'], str(self.source))
+        self.assertEqual(self.convert.call_args.kwargs['qp'], '24')
 
 
 @unittest.skipIf(signal is None or not shutil.which('ffmpeg') or not shutil.which('ffprobe'),
@@ -348,6 +411,32 @@ class FFmpegIntegrationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             envelope = audio_sync.audio_envelope(self.source, 1, 2, directory, np, signal)
         self.assertEqual(len(envelope), 50)
+
+    def test_normal_conversion_applies_ai_correction_and_cut(self):
+        original_output = changer.ffmpeg.output
+
+        def cpu_output(*streams, **options):
+            options['vcodec'] = 'mpeg4'
+            for name in ('rc', 'cq', 'qp', 'b:v', 'maxrate', 'preset'):
+                options.pop(name, None)
+            return original_output(*streams, **options)
+
+        with patch.object(changer.ffmpeg, 'output', side_effect=cpu_output):
+            for correction in (-400, 0, 400):
+                destination = self.directory / f'converted_{correction}.mp4'
+                changer.convert_video(str(self.source), str(destination), '999', '00:00:00.200',
+                                      '00:00:03.200', 'cq', '24', '', '', sync_correction=correction)
+                for track in range(2):
+                    decoded = subprocess.run([
+                        'ffmpeg', '-v', 'error', '-i', str(destination), '-map', f'0:a:{track}',
+                        '-ar', '16000', '-f', 'f32le', 'pipe:1',
+                    ], check=True, capture_output=True).stdout
+                    samples = np.frombuffer(decoded, dtype='<f4').reshape(-1, 2)
+                    self.assertAlmostEqual(len(samples) / 16000, 3, delta=.15)
+                    for channel, original_peak in enumerate((1.0, 1.3)):
+                        power = samples[:, channel] ** 2
+                        centroid = np.dot(np.arange(len(power)) / 16000, power) / power.sum()
+                        self.assertAlmostEqual(centroid, original_peak - .2 + correction / 1000, delta=.05)
 
     @unittest.skipUnless(audio_sync.MODEL_PATH.is_file(), 'Face model has not been downloaded')
     def test_real_face_detector_rejects_blank_video_without_output(self):

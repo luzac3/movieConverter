@@ -1,6 +1,7 @@
 import os
 import shutil
 import queue
+import tempfile
 import threading
 import ffmpeg
 import tkinter as tk
@@ -205,9 +206,13 @@ def get_rate_control_options(mode, quality, vbr_avg, vbr_max):
         return {'rc': 'vbr', 'b:v': vbr_avg, 'maxrate': vbr_max}
     raise ValueError("エンコーディングモードが不正です")
 
-def convert_video(in_file, out_file, delay, start, end, mode, qp, vbr_avg, vbr_max, crop=None):
+def convert_video(in_file, out_file, delay, start, end, mode, qp, vbr_avg, vbr_max, crop=None,
+                  sync_correction=None):
     # GPU単一パスエンコード、音声正規化、AAC変換、副音声保持
     rate_control_options = get_rate_control_options(mode, qp, vbr_avg, vbr_max)
+    if sync_correction is not None and (not isinstance(sync_correction, int) or abs(sync_correction) > 3000):
+        raise ValueError('AI補正値は±3000ms以内の整数で指定してください')
+    audio_delay = sync_correction if sync_correction is not None else int(delay or 0)
     video_filter = get_video_crop_filter(in_file, crop) if crop is not None else 'bwdif=mode=0'
     audio_streams = get_audio_streams(in_file)
     input_kwargs = {}
@@ -222,26 +227,22 @@ def convert_video(in_file, out_file, delay, start, end, mode, qp, vbr_avg, vbr_m
     # 映像ストリーム
     video = input_stream.video
 
-    # 音声ストリーム
-    audios = []
-    for i, _ in enumerate(audio_streams):
-        a = input_stream['a:{}'.format(i)]
-        if delay and i == 0:
-            # 主音声のみ遅延
-            a = a.filter('adelay', delays=int(delay))
-        audios.append(a)
-
-    # ラウドネス正規化
-    audios = [a.filter('loudnorm', I='-16', TP='-1.5', LRA='11') for a in audios]
-
     # GPU エンコード: 音声あり、正規化・遅延処理
-    input_stream = ffmpeg.input(in_file, **input_kwargs)
-    video = input_stream.video
     audios = []
     for i, _ in enumerate(audio_streams):
         a = input_stream['a:{}'.format(i)]
-        if delay and i == 0:
-            a = a.filter('adelay', delays=int(delay))
+        if sync_correction is not None:
+            a = a.filter('aresample', **{'async': 1, 'first_pts': 0})
+            if audio_delay > 0:
+                a = a.filter('adelay', delays=audio_delay, all=1)
+            elif audio_delay < 0:
+                a = a.filter('atrim', start=-audio_delay / 1000).filter('asetpts', 'PTS-STARTPTS')
+            a = a.filter('apad')
+        elif i == 0:
+            if audio_delay > 0:
+                a = a.filter('adelay', delays=audio_delay)
+            elif audio_delay < 0:
+                a = a.filter('atrim', start=-audio_delay / 1000).filter('asetpts', 'PTS-STARTPTS').filter('apad')
         a = a.filter('loudnorm', I='-16', TP='-1.5', LRA='11')
         audios.append(a)
 
@@ -256,6 +257,8 @@ def convert_video(in_file, out_file, delay, start, end, mode, qp, vbr_avg, vbr_m
     }
 
     output_kwargs.update(rate_control_options)
+    if sync_correction is not None or audio_delay < 0:
+        output_kwargs['shortest'] = None
 
     stream = ffmpeg.output(
         video,
@@ -273,8 +276,11 @@ def convert_video(in_file, out_file, delay, start, end, mode, qp, vbr_avg, vbr_m
             print(e.stderr.decode('utf8'))
         else:
             print(str(e))
+        raise
 
 def process():
+    if sync_running:
+        return
     file_mode = input_notebook.select() == str(file_tab)
     input_path = input_file_var.get() if file_mode else input_path_var.get()
     output_path = output_path_var.get()
@@ -310,6 +316,18 @@ def process():
         return
 
     if file_mode:
+        if sync_enabled_var.get():
+            try:
+                analysis_start, analysis_duration = audio_sync.parse_analysis_range(
+                    sync_start_var.get(), sync_minutes_var.get())
+            except ValueError as exc:
+                messagebox.showerror('エラー', str(exc))
+                return
+            conversion = dict(in_file=input_path, delay=delay, start=start, end=end,
+                              mode=mode, qp=qp, vbr_avg=vbr_avg, vbr_max=vbr_max, crop=crop)
+            start_audio_sync(convert_button.winfo_toplevel(), conversion, output_dir,
+                             analysis_start, analysis_duration)
+            return
         try:
             os.makedirs(output_dir, exist_ok=True)
             out_file = os.path.join(output_dir, os.path.splitext(os.path.basename(input_path))[0] + ".mp4")
@@ -338,30 +356,40 @@ def process():
                 shutil.copy2(in_file, os.path.join(out_dir, file))
     messagebox.showinfo("完了", "変換が完了しました")
 
-def start_audio_sync(parent):
+def start_audio_sync(parent, conversion, output_dir, start, duration):
     global sync_running
     if sync_running:
         return
-    path, output = input_file_var.get(), output_path_var.get()
-    if not os.path.isfile(path) or not path.lower().endswith(VIDEO_EXTS) or not output:
-        messagebox.showerror('エラー', '有効な動画ファイルと出力フォルダを指定してください')
-        return
-    try:
-        start, duration = audio_sync.parse_analysis_range(sync_start_var.get(), sync_minutes_var.get())
-    except ValueError as exc:
-        messagebox.showerror('エラー', str(exc))
-        return
+    conversion = conversion.copy()
     events = queue.Queue()
     sync_running = True
-    sync_button.config(state='disabled')
+    convert_button.config(state='disabled')
     sync_status_var.set('AI解析を開始します')
 
-    def work():
+    def analyze():
         try:
-            result, destination = audio_sync.analyze_and_correct(
-                path, output, start, duration, progress=lambda text: events.put(('progress', text)))
+            result = audio_sync.analyze_sync(
+                conversion['in_file'], start, duration,
+                progress=lambda text: events.put(('progress', text)))
+            events.put(('analyzed', result))
+        except Exception as exc:
+            events.put(('error', str(exc)))
+
+    def convert(result):
+        destination = None
+        try:
+            os.makedirs(output_dir, exist_ok=True)
+            prefix = os.path.splitext(os.path.basename(conversion['in_file']))[0] + '_synced_'
+            descriptor, destination = tempfile.mkstemp(prefix=prefix, suffix='.mp4', dir=output_dir)
+            os.close(descriptor)
+            convert_video(out_file=destination, sync_correction=result.correction_ms, **conversion)
             events.put(('done', (result, destination)))
         except Exception as exc:
+            if destination is not None:
+                try:
+                    os.remove(destination)
+                except OSError:
+                    pass
             events.put(('error', str(exc)))
 
     def poll():
@@ -372,23 +400,29 @@ def start_audio_sync(parent):
                 if kind == 'progress':
                     sync_status_var.set(value)
                     continue
+                if kind == 'analyzed':
+                    conversion['delay'] = str(value.correction_ms)
+                    delay_var.set(conversion['delay'])
+                    sync_status_var.set(f'解析完了: {value.correction_ms:+d} ms / 通常変換中')
+                    threading.Thread(target=convert, args=(value,), daemon=True).start()
+                    continue
                 sync_running = False
-                sync_button.config(state='normal')
+                convert_button.config(state='normal')
                 if kind == 'error':
-                    sync_status_var.set('解析・補正を中止しました')
-                    messagebox.showerror('AI音ズレ補正', value)
+                    sync_status_var.set('解析・変換を中止しました')
+                    messagebox.showerror('解析・変換エラー', value)
                 else:
                     result, destination = value
                     text = (f'音声補正: {result.correction_ms:+d} ms（＋は遅延／−は前倒し）\n'
                             f'相関: {result.correlation:.2f} / 一致区間: {result.windows}\n'
                             f'保存先: {destination}')
                     sync_status_var.set(f'完了: 音声補正 {result.correction_ms:+d} ms')
-                    messagebox.showinfo('AI音ズレ補正完了', text)
+                    messagebox.showinfo('変換完了', text)
                 return
         except queue.Empty:
             parent.after(100, poll)
 
-    threading.Thread(target=work, daemon=True).start()
+    threading.Thread(target=analyze, daemon=True).start()
     parent.after(100, poll)
 
 
@@ -398,7 +432,7 @@ def main():
     global qp_var, vbr_avg_var, vbr_max_var, encoding_mode_var
     global qp_entry, vbr_avg_entry, vbr_max_entry
     global crop_ratio_var, crop_enabled_var, crop_status_var
-    global sync_start_var, sync_minutes_var, sync_status_var, sync_button
+    global sync_start_var, sync_minutes_var, sync_status_var, sync_enabled_var, convert_button
 
     root = tk.Tk()
     root.title("動画一括MP4変換(AV1 GPU CQ/QP/VBR/音量正規化/副音声対応)")
@@ -420,6 +454,7 @@ def main():
     sync_start_var = tk.StringVar(value='00:00:00')
     sync_minutes_var = tk.StringVar(value='')
     sync_status_var = tk.StringVar(value='未解析')
+    sync_enabled_var = tk.BooleanVar(value=False)
 
     input_notebook = ttk.Notebook(root)
     input_notebook.grid(row=0, column=0, columnspan=3, sticky='ew', padx=8, pady=8)
@@ -481,22 +516,22 @@ def main():
     tk.Label(crop_frame, text='主画面全体＝動画全体として対応します。映像の読み込み・表示は行いません。\n画面と動画の縦横比が異なる場合は、切り抜き後に選択比率へ補正します。').grid(row=2, column=0, columnspan=3)
     sync_frame = tk.LabelFrame(file_tab, text='AI音ズレ解析・自動補正（口の動き／全編共通）')
     sync_frame.grid(row=4, column=0, columnspan=3, sticky='ew', padx=8, pady=8)
-    tk.Label(sync_frame, text='解析開始 hh:mm:ss（空欄＝先頭）').grid(row=0, column=0)
-    tk.Entry(sync_frame, textvariable=sync_start_var, width=14).grid(row=0, column=1)
-    tk.Label(sync_frame, text='解析時間 分（空欄＝末尾まで）').grid(row=1, column=0)
-    tk.Entry(sync_frame, textvariable=sync_minutes_var, width=14).grid(row=1, column=1)
-    sync_button = tk.Button(sync_frame, text='解析して補正動画を保存', command=lambda: start_audio_sync(root))
-    sync_button.grid(row=2, column=0, columnspan=2)
+    tk.Checkbutton(sync_frame, text='変換前にAI音ズレ解析を行う', variable=sync_enabled_var).grid(row=0, column=0, columnspan=2)
+    tk.Label(sync_frame, text='解析開始 hh:mm:ss（空欄＝先頭）').grid(row=1, column=0)
+    tk.Entry(sync_frame, textvariable=sync_start_var, width=14).grid(row=1, column=1)
+    tk.Label(sync_frame, text='解析時間 分（空欄＝末尾まで）').grid(row=2, column=0)
+    tk.Entry(sync_frame, textvariable=sync_minutes_var, width=14).grid(row=2, column=1)
     tk.Label(sync_frame, textvariable=sync_status_var, wraplength=520).grid(row=3, column=0, columnspan=2)
     tk.Label(sync_frame, text='未指定＝全動画を解析。10秒以上／探索±3秒。顔が明瞭な単独歌唱・台詞を推奨。\n'
              '判定困難時は保存しません。足音・部分ズレ・徐々に増えるズレは非対応。\n'
-             '元動画を残し、出力先/editMovieへ別名MKVで全編保存（映像コピー／全音声補正）。\n'
-             '上のカット・切り抜き、および手動遅延・エンコード設定は適用しません。').grid(row=4, column=0, columnspan=2)
-    tk.Button(root, text="変換開始", command=process).grid(row=11, column=1)
+             '有効時は「変換開始」で解析後、カット・切り抜き・品質設定どおり通常変換します。\n'
+             '手動遅延を推定値に置換し全音声を補正。元動画を残し別名MP4で保存します。').grid(row=4, column=0, columnspan=2)
+    convert_button = tk.Button(root, text="変換開始", command=process)
+    convert_button.grid(row=11, column=1)
 
     def close():
         if sync_running:
-            messagebox.showinfo('AI音ズレ補正', '解析・保存が完了してから終了してください')
+            messagebox.showinfo('AI音ズレ補正', '解析・変換が完了してから終了してください')
         else:
             root.destroy()
 
