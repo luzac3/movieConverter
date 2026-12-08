@@ -104,6 +104,51 @@ class ConversionTests(unittest.TestCase):
         probe.assert_not_called()
 
 
+class CropOverlayTests(unittest.TestCase):
+    def setUp(self):
+        self.overlay = Mock()
+        self.overlay.rect = (100, 200, 400, 225)
+        self.overlay.ratio_name = '16:9'
+        self.overlay.ratio = (16, 9)
+        self.overlay.screen_width = 1920
+        self.overlay.screen_height = 1080
+        self.overlay.drag_origin = None
+
+    def test_move_rectangle_has_nontransparent_fill(self):
+        changer.CropOverlay.draw(self.overlay)
+        rectangle = self.overlay.canvas.create_rectangle.call_args_list[0]
+        self.assertEqual(rectangle.args, (103, 203, 497, 422))
+        self.assertEqual(rectangle.kwargs['tags'], ('selection', 'move'))
+        self.assertEqual(rectangle.kwargs['fill'], 'black')
+
+    def test_resize_handle_is_drawn_above_move_area(self):
+        changer.CropOverlay.draw(self.overlay)
+        last_item = self.overlay.canvas.method_calls[-1]
+        self.assertEqual(last_item[0], 'create_rectangle')
+        self.assertEqual(last_item.args, (482, 407, 498, 423))
+        self.assertEqual(last_item.kwargs['tags'], ('selection', 'resize'))
+
+    def test_drag_from_center_moves_whole_rectangle(self):
+        changer.CropOverlay.start_drag(
+            self.overlay, Mock(x_root=300, y_root=312), False,
+        )
+        changer.CropOverlay.drag(self.overlay, Mock(x_root=350, y_root=342))
+        self.assertEqual(self.overlay.rect, (150, 230, 400, 225))
+        self.overlay.draw.assert_called_once()
+        changer.CropOverlay.end_drag(self.overlay, Mock())
+        self.assertIsNone(self.overlay.drag_origin)
+
+    def test_resize_preserves_origin_and_aspect_ratio(self):
+        changer.CropOverlay.start_drag(
+            self.overlay, Mock(x_root=490, y_root=415), True,
+        )
+        changer.CropOverlay.drag(self.overlay, Mock(x_root=570, y_root=460))
+        x, y, width, height = self.overlay.rect
+        self.assertEqual((x, y), (100, 200))
+        self.assertAlmostEqual(width, 480)
+        self.assertAlmostEqual(height, 270)
+
+
 class CropTests(unittest.TestCase):
     def test_frame_keeps_ratio_and_stays_on_screen(self):
         for ratio in changer.CROP_RATIOS.values():

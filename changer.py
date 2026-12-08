@@ -67,6 +67,7 @@ class CropOverlay(tk.Toplevel):
         self.overrideredirect(True)
         self.attributes('-topmost', True)
         self.attributes('-transparentcolor', '#010203')
+        self.attributes('-alpha', 0.35)
         self.geometry(f'{self.screen_width}x{self.screen_height}+0+0')
         self.canvas = tk.Canvas(self, bg='#010203', highlightthickness=0)
         self.canvas.pack(fill='both', expand=True)
@@ -77,7 +78,7 @@ class CropOverlay(tk.Toplevel):
             width = selection[2] * self.screen_width
         self.rect = fit_crop_rect(x, y, width, self.screen_width, self.screen_height, self.ratio)
         toolbar = tk.Frame(self.canvas, bg='white')
-        tk.Label(toolbar, text=f'{ratio_name}  枠の縁：移動／右下：サイズ変更', bg='white').pack(side='left')
+        tk.Label(toolbar, text=f'{ratio_name}  枠内：移動／右下：サイズ変更', bg='white').pack(side='left')
         tk.Button(toolbar, text='確定 (Enter)', command=self.confirm).pack(side='left')
         tk.Button(toolbar, text='キャンセル (Esc)', command=self.destroy).pack(side='left')
         self.canvas.create_window(self.screen_width / 2, 0, anchor='n', window=toolbar)
@@ -96,7 +97,8 @@ class CropOverlay(tk.Toplevel):
         self.canvas.delete('selection')
         x, y, width, height = self.rect
         self.canvas.create_rectangle(x + 3, y + 3, x + width - 3, y + height - 3,
-                                     outline='#ff6600', width=6, tags=('selection', 'move'))
+                                     fill='black', outline='#ff6600', width=6,
+                                     tags=('selection', 'move'))
         self.canvas.create_text(x + 10, y + 14, anchor='w', fill='#ff6600',
                                 text=f'{self.ratio_name}  {round(width)} × {round(height)}',
                                 tags=('selection', 'move'))
