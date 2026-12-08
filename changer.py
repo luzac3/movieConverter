@@ -28,7 +28,7 @@ def get_audio_streams(input_file):
 
 def update_encoding_mode():
     # ラジオボタン選択に応じてフォーム有効/無効を切り替え
-    if encoding_mode_var.get() == 'qp':
+    if encoding_mode_var.get() in ('cq', 'qp'):
         qp_entry.config(state='normal')
         vbr_avg_entry.config(state='disabled')
         vbr_max_entry.config(state='disabled')
@@ -37,8 +37,27 @@ def update_encoding_mode():
         vbr_avg_entry.config(state='normal')
         vbr_max_entry.config(state='normal')
 
+def get_rate_control_options(mode, quality, vbr_avg, vbr_max):
+    if mode in ('cq', 'qp'):
+        minimum = 1 if mode == 'cq' else 0
+        try:
+            value = int(quality)
+        except (TypeError, ValueError):
+            raise ValueError(f"{mode.upper()}値は{minimum}〜63の整数で指定してください") from None
+        if not minimum <= value <= 63:
+            raise ValueError(f"{mode.upper()}値は{minimum}〜63の整数で指定してください")
+        if mode == 'cq':
+            return {'rc': 'vbr', 'cq': value, 'b:v': 0}
+        return {'rc': 'constqp', 'qp': value}
+    if mode == 'vbr':
+        if not vbr_avg or not vbr_max:
+            raise ValueError("VBRの平均と最大ビットレートを指定してください")
+        return {'rc': 'vbr', 'b:v': vbr_avg, 'maxrate': vbr_max}
+    raise ValueError("エンコーディングモードが不正です")
+
 def convert_video(in_file, out_file, delay, start, end, mode, qp, vbr_avg, vbr_max):
     # GPU単一パスエンコード、音声正規化、AAC変換、副音声保持
+    rate_control_options = get_rate_control_options(mode, qp, vbr_avg, vbr_max)
     audio_streams = get_audio_streams(in_file)
     input_kwargs = {}
     if start:
@@ -85,11 +104,7 @@ def convert_video(in_file, out_file, delay, start, end, mode, qp, vbr_avg, vbr_m
         'preset': 'p7'
     }
 
-    if mode == 'qp':
-        output_kwargs['qp'] = int(qp)
-    else:
-        output_kwargs['b:v'] = vbr_avg
-        output_kwargs['maxrate'] = vbr_max
+    output_kwargs.update(rate_control_options)
 
     stream = ffmpeg.output(
         video,
@@ -123,12 +138,10 @@ def process():
         messagebox.showerror("エラー", "入力・出力フォルダを指定してください")
         return
 
-    if mode == 'qp' and not qp:
-        messagebox.showerror("エラー", "QP値を指定してください")
-        return
-
-    if mode == 'vbr' and (not vbr_avg or not vbr_max):
-        messagebox.showerror("エラー", "VBRの平均と最大ビットレートを指定してください")
+    try:
+        get_rate_control_options(mode, qp, vbr_avg, vbr_max)
+    except ValueError as e:
+        messagebox.showerror("エラー", str(e))
         return
 
     for root, _, files in os.walk(input_dir):
@@ -148,55 +161,67 @@ def process():
                 shutil.copy2(in_file, os.path.join(out_dir, file))
     messagebox.showinfo("完了", "変換が完了しました")
 
-root = tk.Tk()
-root.title("動画一括MP4変換(AV1 GPU QP/VBR/音量正規化/副音声対応)")
+def main():
+    global input_path_var, output_path_var, delay_var, start_var, end_var
+    global qp_var, vbr_avg_var, vbr_max_var, encoding_mode_var
+    global qp_entry, vbr_avg_entry, vbr_max_entry
 
-input_path_var = tk.StringVar(value="")
-output_path_var = tk.StringVar(value="")
-delay_var = tk.StringVar(value="0")
-start_var = tk.StringVar(value="00:00:00")
-end_var = tk.StringVar(value="")
-qp_var = tk.StringVar(value="24")
-vbr_avg_var = tk.StringVar(value="2000k")
-vbr_max_var = tk.StringVar(value="4000k")
-encoding_mode_var = tk.StringVar(value='qp')
+    root = tk.Tk()
+    root.title("動画一括MP4変換(AV1 GPU CQ/QP/VBR/音量正規化/副音声対応)")
 
-tk.Label(root, text="入力フォルダ").grid(row=0, column=0)
-tk.Entry(root, textvariable=input_path_var, width=40).grid(row=0, column=1)
-tk.Button(root, text="参照", command=select_input_dir).grid(row=0, column=2)
+    input_path_var = tk.StringVar(value="")
+    output_path_var = tk.StringVar(value="")
+    delay_var = tk.StringVar(value="0")
+    start_var = tk.StringVar(value="00:00:00")
+    end_var = tk.StringVar(value="")
+    qp_var = tk.StringVar(value="24")
+    vbr_avg_var = tk.StringVar(value="2000k")
+    vbr_max_var = tk.StringVar(value="4000k")
+    encoding_mode_var = tk.StringVar(value='cq')
 
-tk.Label(root, text="出力フォルダ").grid(row=1, column=0)
-tk.Entry(root, textvariable=output_path_var, width=40).grid(row=1, column=1)
-tk.Button(root, text="参照", command=select_output_dir).grid(row=1, column=2)
+    tk.Label(root, text="入力フォルダ").grid(row=0, column=0)
+    tk.Entry(root, textvariable=input_path_var, width=40).grid(row=0, column=1)
+    tk.Button(root, text="参照", command=select_input_dir).grid(row=0, column=2)
 
-tk.Label(root, text="音声と映像のずれ(ms)").grid(row=2, column=0)
-tk.Entry(root, textvariable=delay_var).grid(row=2, column=1)
+    tk.Label(root, text="出力フォルダ").grid(row=1, column=0)
+    tk.Entry(root, textvariable=output_path_var, width=40).grid(row=1, column=1)
+    tk.Button(root, text="参照", command=select_output_dir).grid(row=1, column=2)
 
-tk.Label(root, text="サンプリング開始時間(例: 00:00:10)").grid(row=3, column=0)
-tk.Entry(root, textvariable=start_var).grid(row=3, column=1)
+    tk.Label(root, text="音声と映像のずれ(ms)").grid(row=2, column=0)
+    tk.Entry(root, textvariable=delay_var).grid(row=2, column=1)
 
-tk.Label(root, text="サンプリング終了時間(例: 00:00:30)").grid(row=4, column=0)
-tk.Entry(root, textvariable=end_var).grid(row=4, column=1)
+    tk.Label(root, text="サンプリング開始時間(例: 00:00:10)").grid(row=3, column=0)
+    tk.Entry(root, textvariable=start_var).grid(row=3, column=1)
 
-# エンコーディングモード選択
-tk.Label(root, text="エンコーディングモード").grid(row=5, column=0)
-tk.Radiobutton(root, text="QP (品質ベース)", variable=encoding_mode_var, value='qp', command=update_encoding_mode).grid(row=5, column=1, sticky='w')
-tk.Radiobutton(root, text="VBR (ビットレートベース)", variable=encoding_mode_var, value='vbr', command=update_encoding_mode).grid(row=5, column=2, sticky='w')
+    tk.Label(root, text="サンプリング終了時間(例: 00:00:30)").grid(row=4, column=0)
+    tk.Entry(root, textvariable=end_var).grid(row=4, column=1)
 
-# QP設定
-tk.Label(root, text="QP値(0-63、低いほど高品質)").grid(row=6, column=0)
-qp_entry = tk.Entry(root, textvariable=qp_var)
-qp_entry.grid(row=6, column=1)
+    # エンコーディングモード選択
+    tk.Label(root, text="エンコーディングモード").grid(row=5, column=0)
+    mode_frame = tk.Frame(root)
+    mode_frame.grid(row=5, column=1, columnspan=2, sticky='w')
+    tk.Radiobutton(mode_frame, text="CQ (一定品質・推奨)", variable=encoding_mode_var, value='cq', command=update_encoding_mode).pack(anchor='w')
+    tk.Radiobutton(mode_frame, text="QP (固定量子化)", variable=encoding_mode_var, value='qp', command=update_encoding_mode).pack(anchor='w')
+    tk.Radiobutton(mode_frame, text="VBR (ビットレートベース)", variable=encoding_mode_var, value='vbr', command=update_encoding_mode).pack(anchor='w')
 
-# VBR設定
-tk.Label(root, text="平均ビットレート(例: 2000k)").grid(row=7, column=0)
-vbr_avg_entry = tk.Entry(root, textvariable=vbr_avg_var, state='disabled')
-vbr_avg_entry.grid(row=7, column=1)
+    # 品質設定
+    tk.Label(root, text="品質値(CQ:1-63 / QP:0-63、低いほど高品質)").grid(row=6, column=0)
+    qp_entry = tk.Entry(root, textvariable=qp_var)
+    qp_entry.grid(row=6, column=1)
 
-tk.Label(root, text="最大ビットレート(例: 4000k)").grid(row=8, column=0)
-vbr_max_entry = tk.Entry(root, textvariable=vbr_max_var, state='disabled')
-vbr_max_entry.grid(row=8, column=1)
+    # VBR設定
+    tk.Label(root, text="平均ビットレート(例: 2000k)").grid(row=7, column=0)
+    vbr_avg_entry = tk.Entry(root, textvariable=vbr_avg_var, state='disabled')
+    vbr_avg_entry.grid(row=7, column=1)
 
-tk.Button(root, text="変換開始", command=process).grid(row=9, column=1)
+    tk.Label(root, text="最大ビットレート(例: 4000k)").grid(row=8, column=0)
+    vbr_max_entry = tk.Entry(root, textvariable=vbr_max_var, state='disabled')
+    vbr_max_entry.grid(row=8, column=1)
 
-root.mainloop()
+    tk.Label(root, text="CQは画質目標に応じて容量が変動します。CQとQPの同じ値は同じ画質ではありません。\nまずCQ 24で確認し、画質優先なら値を下げ、容量優先なら上げてください。").grid(row=9, column=0, columnspan=3)
+    tk.Button(root, text="変換開始", command=process).grid(row=10, column=1)
+
+    root.mainloop()
+
+if __name__ == '__main__':
+    main()
