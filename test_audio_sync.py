@@ -21,6 +21,9 @@ class RangeTests(unittest.TestCase):
     def test_empty_range_is_whole_video(self):
         self.assertEqual(audio_sync.parse_analysis_range('', ''), (0, None))
 
+    def test_default_start_is_whole_video(self):
+        self.assertEqual(audio_sync.parse_analysis_range('00:00:00', ''), (0, None))
+
     def test_range_supports_start_and_fractional_minutes(self):
         self.assertEqual(audio_sync.parse_analysis_range(' 01:02:03 ', ' 1.5 '), (3723, 90))
         self.assertEqual(audio_sync.parse_analysis_range('', '2'), (0, 120))
@@ -135,7 +138,9 @@ class SaveTests(unittest.TestCase):
         filters = audio_sync.correction_filter(0, 10)
         self.assertNotIn('adelay', filters)
         self.assertIn('apad', filters)
-        for offset, duration in [(3001, 10), (0, 0), (0, float('nan'))]:
+        for offset, duration in [(3001, 10), (-3001, 10), (float('nan'), 10),
+                                 (float('inf'), 10), (float('-inf'), 10),
+                                 (0, 0), (0, float('nan')), (0, float('inf'))]:
             with self.subTest(), self.assertRaises(audio_sync.SyncError):
                 audio_sync.correction_filter(offset, duration)
 
@@ -269,6 +274,12 @@ class GuiSyncTests(unittest.TestCase):
         self.assertFalse(changer.sync_running)
         self.button.config.assert_called_with(state='normal')
 
+    def test_default_range_is_passed_to_worker(self):
+        changer.sync_start_var.get.return_value = '00:00:00'
+        changer.sync_minutes_var.get.return_value = ''
+        self.launch_and_poll()
+        self.assertEqual(self.analyze.call_args.args, ('source.mp4', 'output', 0, None))
+
     def test_reentry_does_not_start_second_worker(self):
         changer.start_audio_sync(self.parent)
         changer.start_audio_sync(self.parent)
@@ -308,9 +319,17 @@ class FFmpegIntegrationTests(unittest.TestCase):
         ])
 
     def test_real_correction_moves_both_channels_and_both_tracks(self):
+        def video_hash(path):
+            return subprocess.run([
+                'ffmpeg', '-v', 'error', '-i', str(path), '-map', '0:v:0',
+                '-c:v', 'copy', '-f', 'hash', '-hash', 'sha256', 'pipe:1',
+            ], check=True, capture_output=True).stdout
+
+        original_hash = video_hash(self.source)
         for correction in (-400, 400):
             with self.subTest(correction=correction):
                 destination = audio_sync.save_corrected(self.source, self.directory, correction, 12)
+                self.assertEqual(video_hash(destination), original_hash)
                 metadata = audio_sync.ffmpeg.probe(destination)
                 self.assertEqual(len([s for s in metadata['streams'] if s['codec_type'] == 'audio']), 2)
                 self.assertEqual(next(s for s in metadata['streams'] if s['codec_type'] == 'video')['codec_name'], 'mpeg4')

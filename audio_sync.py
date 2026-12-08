@@ -256,7 +256,8 @@ def estimate_offset(mouth, audio, fps=FPS, max_shift=3):
 
 
 def correction_filter(correction_ms, duration):
-    if not math.isfinite(duration) or duration <= 0 or abs(correction_ms) > 3000:
+    if (not math.isfinite(correction_ms) or not math.isfinite(duration)
+            or duration <= 0 or abs(correction_ms) > 3000):
         raise SyncError('補正値または動画の長さが不正です')
     filters = ['aresample=async=1:first_pts=0']
     if correction_ms > 0:
@@ -291,7 +292,7 @@ def save_corrected(path, output_directory, correction_ms, duration):
             Path(temporary).unlink(missing_ok=True)
 
 
-def analyze_and_correct(path, output_directory, start=0, duration=None, progress=lambda text: None):
+def analyze_sync(path, start=0, duration=None, progress=lambda text: None):
     if not math.isfinite(start) or start < 0 or (duration is not None and (not math.isfinite(duration) or duration <= 0)):
         raise SyncError('解析範囲が不正です')
     dependencies = load_dependencies()
@@ -308,6 +309,12 @@ def analyze_and_correct(path, output_directory, start=0, duration=None, progress
         mouth = visual_envelope(path, video_index, start, duration, model, dependencies, progress)
         progress('音ズレを推定中')
         result = estimate_offset(mouth, audio)
+    return result
+
+
+def analyze_and_correct(path, output_directory, start=0, duration=None, progress=lambda text: None):
+    result = analyze_sync(path, start, duration, progress)
+    total, _ = probe_media(path)
     progress(f'音声補正 {result.correction_ms:+d} ms / 全編を保存中')
     destination = save_corrected(path, output_directory, result.correction_ms, total)
     return result, destination

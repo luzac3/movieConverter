@@ -415,7 +415,7 @@ def main():
     crop_enabled_var = tk.BooleanVar(value=False)
     crop_status_var = tk.StringVar(value='未指定：範囲を指定してください')
     crop_ratio_var.trace_add('write', change_crop_ratio)
-    sync_start_var = tk.StringVar(value='')
+    sync_start_var = tk.StringVar(value='00:00:00')
     sync_minutes_var = tk.StringVar(value='')
     sync_status_var = tk.StringVar(value='未解析')
 
